@@ -5,6 +5,8 @@
 -- match_settings: one row per match the admin touched.
 --   is_visible = false  -> the Worker removes the match from matches_date_get (site lists)
 --   channel / r2_slug   -> the Worker injects "stream": { channel, r2_slug } into the match
+--   embed_url           -> external https:// player page; the Worker injects "stream": { embed_url }
+--                          and the match page shows it in an <iframe> (one source per row)
 -- No row = default (visible, no stream). The dashboard deletes rows that are back to default.
 --
 -- Access: anon (the Worker) can READ; only users in stream_admins can write.
@@ -17,9 +19,16 @@ create table if not exists public.match_settings (
   is_visible boolean not null default true,
   channel    text check (channel ~ '^[A-Za-z0-9_-]{1,64}$'),
   r2_slug    text check (r2_slug ~ '^[A-Za-z0-9_-]{1,64}$'),
+  embed_url  text,
   updated_at timestamptz not null default now(),
   updated_by uuid default auth.uid()
 );
+
+-- Existing tables: add the column and its check (same as migrations/2026-11-28-embed-url.sql)
+alter table public.match_settings add column if not exists embed_url text;
+alter table public.match_settings drop constraint if exists match_settings_embed_url_check;
+alter table public.match_settings add constraint match_settings_embed_url_check
+  check (embed_url is null or (char_length(embed_url) <= 2048 and embed_url ~ '^https://[^[:space:]"''<>`]+$'));
 
 -- Admins ---------------------------------------------------------------------------------
 create table if not exists public.stream_admins (
@@ -51,8 +60,9 @@ create trigger match_settings_touch before insert or update on public.match_sett
 -- Without these, every request fails with "permission denied for table match_settings"
 -- (42501) before RLS is even checked. RLS below still decides which rows/actions pass.
 grant usage on schema public to anon, authenticated;
--- anon may read only the show/hide columns (the Worker); channel / r2_slug stay private.
-grant select (match_id, is_visible) on public.match_settings to anon;
+-- anon (the Worker) reads the show/hide columns and the stream columns. The Worker attaches
+-- streams only for its STREAM_ORIGINS (px-league.site, www.px-league.site, tariq-live.blogspot.com).
+grant select (match_id, is_visible, channel, r2_slug, embed_url) on public.match_settings to anon;
 grant select on public.match_settings to authenticated;
 grant insert, update, delete on public.match_settings to authenticated;
 revoke all on public.stream_admins from anon, authenticated;   -- read only via is_stream_admin()
