@@ -34,7 +34,8 @@
 <!-- =============================================================================
      PX League - Master Match Controller (private dashboard; host it on Vercel / Pages)
      - Lists ALL matches of a day from the Worker (?raw=1: unfiltered, dashboard origin only)
-     - Per match: show/hide on the site + optional stream (channel / r2_slug)
+     - Per match: show/hide on the site + optional stream: our channel (channel / r2_slug) OR a
+       direct external link (embed_url) that the match page loads in an <iframe>
      - Saves to Supabase "match_settings"; the Worker merges it into the site's match data.
      Fill CONFIG. Leave SUPABASE_URL empty to try it in MOCK mode (settings in localStorage).
      ============================================================================= -->
@@ -161,24 +162,40 @@
             <div class="flex items-center justify-between">
               <p class="font-bold">البث المباشر <span class="text-xs font-normal text-slate-500">(اختياري)</span></p>
               <span class="flex gap-3">
-                <button type="button" id="sync-channels" title="قراءة R2 slug الحقيقي لكل قناة من الخادم" class="text-xs text-slate-400 transition hover:text-brand">مزامنة القنوات</button>
+                <button type="button" id="sync-channels" data-src="r2" title="قراءة R2 slug الحقيقي لكل قناة من الخادم" class="text-xs text-slate-400 transition hover:text-brand">مزامنة القنوات</button>
                 <button type="button" id="clear-stream" class="text-xs text-slate-400 transition hover:text-red-400">إزالة البث</button>
               </span>
             </div>
-            <label class="grid gap-1 text-xs font-semibold text-slate-400">Channel
+
+            <!-- Stream source: our FFmpeg / R2 channel, or a direct external link shown in an iframe.
+                 One source per match: saving clears the other one. -->
+            <div id="src-tabs" role="tablist" aria-label="مصدر البث" class="grid grid-cols-2 gap-1 rounded-xl border border-ink-700 bg-ink-900 p-1 text-sm">
+              <button type="button" role="tab" data-mode="r2" class="rounded-lg px-3 py-1.5 font-bold transition">قناة FFmpeg / R2</button>
+              <button type="button" role="tab" data-mode="embed" class="rounded-lg px-3 py-1.5 font-bold transition">رابط مباشر (Iframe)</button>
+            </div>
+
+            <label data-src="r2" class="grid gap-1 text-xs font-semibold text-slate-400">Channel
               <select name="channel" dir="ltr" class="rounded-xl border border-ink-700 bg-ink-900 px-3 py-2.5 font-mono text-sm text-slate-100 transition focus:border-brand"></select>
             </label>
             <p id="chan-status" class="hidden text-xs"></p>
-            <label class="grid gap-1 text-xs font-semibold text-slate-400">R2 Slug
+            <label data-src="r2" class="grid gap-1 text-xs font-semibold text-slate-400">R2 Slug
               <input name="r2_slug" placeholder="iwkksjrvle3u" dir="ltr" autocomplete="off" class="rounded-xl border border-ink-700 bg-ink-900 px-3 py-2.5 font-mono text-sm text-slate-100 transition focus:border-brand">
             </label>
+
+            <div data-src="embed" class="hidden grid gap-1">
+              <label class="grid gap-1 text-xs font-semibold text-slate-400">رابط البث الخارجي (https://)
+                <input name="embed_url" type="url" placeholder="https://example.com/embed/live" dir="ltr" autocomplete="off" spellcheck="false" class="rounded-xl border border-ink-700 bg-ink-900 px-3 py-2.5 font-mono text-sm text-slate-100 transition focus:border-brand">
+              </label>
+              <p class="text-[11px] leading-relaxed text-slate-500">يُعرض كما هو داخل iframe في صفحة المباراة، والضغط كله على الموقع الخارجي. يمكنك لصق كود <span dir="ltr" class="font-mono">&lt;iframe&gt;</span> كاملًا وسيُؤخذ منه الرابط.</p>
+            </div>
+
             <div class="rounded-xl border border-dashed border-ink-700 bg-ink-900/60 p-2.5">
               <p class="mb-0.5 text-[11px] text-slate-500">رابط المشغّل</p>
               <code id="preview" dir="ltr" class="block break-all text-xs text-brand">—</code>
             </div>
 
             <!-- Start a broadcast on the selected channel from a source URL (backend /api/channels/start) -->
-            <div class="grid gap-2 rounded-xl border border-ink-700 bg-ink-900/60 p-3">
+            <div data-src="r2" class="grid gap-2 rounded-xl border border-ink-700 bg-ink-900/60 p-3">
               <label class="grid gap-1 text-xs font-semibold text-slate-400">رابط المصدر (m3u8 / mp4 / rtmp)
                 <input name="source_url" type="url" placeholder="https://example.com/live/index.m3u8" dir="ltr" autocomplete="off" class="rounded-xl border border-ink-700 bg-ink-950 px-3 py-2.5 font-mono text-sm text-slate-100 transition focus:border-brand">
               </label>
@@ -225,20 +242,31 @@
 
   // ===========================================================================
   // DATA ADAPTER - the only code that talks to a backend. Swap it for your own API.
-  //   getSettings(ids)  -> Map(match_id -> { is_visible, channel, r2_slug })
-  //   upsert(rows)      rows: [{ match_id, is_visible, channel, r2_slug }]
+  //   getSettings(ids)  -> Map(match_id -> { is_visible, channel, r2_slug, embed_url })
+  //   upsert(rows)      rows: [{ match_id, is_visible, channel, r2_slug, embed_url }]
   //   remove(ids)       back to default (visible, no stream)
   // ===========================================================================
+  // embedMissing: the embed_url column is not in Supabase yet (migrations/2026-11-28-embed-url.sql
+  // not run). Everything else keeps working; saving an iframe link asks for the migration.
+  let embedMissing = false;
+  const isMissingEmbed = (error) => !!error && (error.code === '42703' || error.code === 'PGRST204' || /embed_url/.test(error.message || ''));
   const api = useSupabase ? {
     async getSettings(ids) {
       const map = new Map();
       if (!ids.length) return map;
-      const { data, error } = await sb.from('match_settings').select('match_id, is_visible, channel, r2_slug').in('match_id', ids);
+      const cols = 'match_id, is_visible, channel, r2_slug';
+      let { data, error } = embedMissing ? { error: { code: '42703' } } : await sb.from('match_settings').select(cols + ', embed_url').in('match_id', ids);
+      if (isMissingEmbed(error)) {
+        if (!embedMissing) console.warn('[stream-manager] match_settings.embed_url missing: run migrations/2026-11-28-embed-url.sql');
+        embedMissing = true;
+        ({ data, error } = await sb.from('match_settings').select(cols).in('match_id', ids));
+      }
       if (error) throw error;
       data.forEach((r) => map.set(String(r.match_id), r));
       return map;
     },
     async upsert(rows) {
+      if (embedMissing) rows = rows.map(({ embed_url, ...r }) => r);
       const { error } = await sb.from('match_settings').upsert(rows, { onConflict: 'match_id' });
       if (error) throw error;
     },
@@ -280,8 +308,27 @@
 
   // ---------------------------------------------------------------- state
   const state = { date: dayKey(new Date()), matches: [], settings: new Map(), filter: 'all', q: '', selected: null, loading: false, busy: false, error: '' };
-  const setOf = (id) => state.settings.get(id) || { is_visible: true, channel: null, r2_slug: null };
-  const hasStream = (s) => !!(s.channel || s.r2_slug);
+  const setOf = (id) => state.settings.get(id) || { is_visible: true, channel: null, r2_slug: null, embed_url: null };
+  const hasStream = (s) => !!(s.channel || s.r2_slug || s.embed_url);
+  // A row for one match with only is_visible changed: every stream field is carried over as is.
+  const visRow = (id, visible) => { const s = setOf(id); return { match_id: id, is_visible: visible, channel: s.channel || null, r2_slug: s.r2_slug || null, embed_url: s.embed_url || null }; };
+  // Direct external link (رابط مباشر): https only (an http iframe is blocked as mixed content on the
+  // site). A pasted <iframe ... src="..."> snippet gives its src. Same rules as the Worker and the
+  // Supabase check: <= 2048 chars, no spaces / quotes / angle brackets.
+  const EMBED_MAX = 2048;
+  function parseEmbed(text) {
+    let raw = String(text || '').trim();
+    if (!raw) return { url: '' };
+    const tag = raw.match(/<iframe\b[^>]*?\ssrc\s*=\s*(["']?)([^"'\s>]+)\1/i);
+    if (tag) raw = tag[2].replace(/&amp;/g, '&');
+    if (raw.startsWith('//')) raw = 'https:' + raw;
+    let u;
+    try { u = new URL(raw); } catch { return { url: '', error: 'الرابط غير صالح: الصق الرابط كاملًا ويبدأ بـ https://' }; }
+    if (u.protocol !== 'https:') return { url: '', error: 'يجب أن يبدأ الرابط بـ https:// (روابط http تُحجب داخل الموقع).' };
+    const url = u.toString();
+    if (url.length > EMBED_MAX || /[\s"'<>`]/.test(url)) return { url: '', error: 'الرابط طويل جدًا أو يحتوي على رموز غير مسموحة.' };
+    return { url };
+  }
   function playerUrl(channel, slug) {
     const okC = KEY_RE.test(channel || ''), okS = KEY_RE.test(slug || '');
     if (!okC && !okS) return '';
@@ -377,8 +424,27 @@
     vis.setAttribute('aria-checked', on ? 'true' : 'false');
     $('#vis-hint').textContent = on ? 'تظهر في الرئيسية وصفحة المباريات' : 'مخفية من قوائم الموقع';
   }
+  // Stream source tabs: 'r2' (FFmpeg channel + R2 slug) or 'embed' (direct link in an iframe).
+  let srcMode = 'r2';
+  function setMode(mode) {
+    srcMode = mode === 'embed' ? 'embed' : 'r2';
+    document.querySelectorAll('#src-tabs [data-mode]').forEach((b) => {
+      const on = b.dataset.mode === srcMode;
+      b.setAttribute('aria-selected', on ? 'true' : 'false');
+      b.className = 'rounded-lg px-3 py-1.5 font-bold transition ' + (on ? 'bg-brand text-brand-ink' : 'text-slate-300 hover:bg-ink-800');
+    });
+    form.querySelectorAll('[data-src]').forEach((el) => el.classList.toggle('hidden', el.dataset.src !== srcMode));
+    updatePreview();
+  }
   function updatePreview() {
-    $('#preview').textContent = playerUrl(form.channel.value.trim(), form.r2_slug.value.trim()) || '—';
+    if (srcMode === 'embed') {
+      const e = parseEmbed(form.embed_url.value);
+      $('#preview').textContent = e.url || e.error || '—';
+      $('#preview').className = 'block break-all text-xs ' + (e.error ? 'text-red-400' : 'text-brand');
+    } else {
+      $('#preview').textContent = playerUrl(form.channel.value.trim(), form.r2_slug.value.trim()) || '—';
+      $('#preview').className = 'block break-all text-xs text-brand';
+    }
     renderChannelStatus();
   }
 
@@ -399,7 +465,7 @@
     const el = $('#chan-status');
     if (!el) return;
     const slug = form.r2_slug.value.trim(), st = slugStatus(slug);
-    if (!slug || !st) { el.className = 'hidden text-xs'; el.textContent = ''; return; }
+    if (srcMode !== 'r2' || !slug || !st) { el.className = 'hidden text-xs'; el.textContent = ''; return; }
     el.className = 'text-xs font-semibold ' + (st.live ? 'text-brand' : 'text-amber-300');
     el.textContent = st.live
       ? '● القناة تبث الآن'
@@ -448,11 +514,12 @@
     setVis(s.is_visible !== false);
     setChannel(s.channel);
     form.r2_slug.value = s.r2_slug || '';
+    form.embed_url.value = s.embed_url || '';
     form.source_url.value = '';
     clearInterval(waitTimer);
     beMsg.className = 'hidden';
     msg.className = 'hidden';
-    updatePreview();
+    setMode(s.embed_url ? 'embed' : 'r2');
     checkSavedSlug();
     renderList();
     if (window.matchMedia('(max-width: 1023px)').matches) $('#panel').scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -460,13 +527,15 @@
 
   // Write one or many matches; rows that are back to default are deleted.
   async function persist(rows) {
-    const keep = rows.filter((r) => !r.is_visible || r.channel || r.r2_slug);
-    const drop = rows.filter((r) => r.is_visible && !r.channel && !r.r2_slug).map((r) => Number(r.match_id));
+    rows = rows.map((r) => ({ ...r, channel: r.channel || null, r2_slug: r.r2_slug || null, embed_url: r.embed_url || null }));
+    const isDefault = (r) => r.is_visible && !hasStream(r);
+    const keep = rows.filter((r) => !isDefault(r));
+    const drop = rows.filter(isDefault).map((r) => Number(r.match_id));
     if (keep.length) await api.upsert(keep.map((r) => ({ ...r, match_id: Number(r.match_id) })));
     if (drop.length) await api.remove(drop);
     rows.forEach((r) => {
-      if (r.is_visible && !r.channel && !r.r2_slug) state.settings.delete(String(r.match_id));
-      else state.settings.set(String(r.match_id), { is_visible: r.is_visible, channel: r.channel, r2_slug: r.r2_slug });
+      if (isDefault(r)) state.settings.delete(String(r.match_id));
+      else state.settings.set(String(r.match_id), { is_visible: r.is_visible, channel: r.channel, r2_slug: r.r2_slug, embed_url: r.embed_url });
     });
   }
 
@@ -492,11 +561,33 @@
 
   form.addEventListener('input', updatePreview);
   vis.addEventListener('click', () => setVis(vis.getAttribute('aria-checked') !== 'true'));
-  $('#clear-stream').addEventListener('click', () => { form.channel.value = ''; form.r2_slug.value = ''; updatePreview(); });
-  $('#reset').addEventListener('click', () => { setVis(true); form.channel.value = ''; form.r2_slug.value = ''; updatePreview(); form.requestSubmit(); });
+  $('#src-tabs').addEventListener('click', (e) => { const b = e.target.closest('[data-mode]'); if (b) { setMode(b.dataset.mode); msg.className = 'hidden'; } });
+  // Remove Stream / Reset clear both sources (then "حفظ" / the reset itself writes it).
+  function clearStreamFields() { form.channel.value = ''; form.r2_slug.value = ''; form.embed_url.value = ''; updatePreview(); }
+  $('#clear-stream').addEventListener('click', clearStreamFields);
+  $('#reset').addEventListener('click', () => { setVis(true); clearStreamFields(); setMode('r2'); form.requestSubmit(); });
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     if (!state.selected) return;
+    const visible = vis.getAttribute('aria-checked') === 'true';
+    if (srcMode === 'embed') {
+      // Direct link: the FFmpeg / R2 fields of this match are cleared (one source per match).
+      const raw = form.embed_url.value.trim(), emb = parseEmbed(raw);
+      if (emb.error) return flash(emb.error, false);
+      if (emb.url && embedMissing) return flash('عمود embed_url غير موجود في Supabase: شغّل migrations/2026-11-28-embed-url.sql في SQL Editor ثم أعد تحميل الصفحة.', false);
+      if (emb.url && raw !== emb.url) form.embed_url.value = emb.url;   // pasted <iframe> -> its src
+      const btn = $('#save');
+      btn.disabled = true;
+      try {
+        await persist([{ match_id: state.selected, is_visible: visible, channel: null, r2_slug: null, embed_url: emb.url || null }]);
+        form.channel.value = ''; form.r2_slug.value = '';
+        flash(emb.url ? 'تم الحفظ ✓ — سيظهر الرابط داخل iframe في صفحة المباراة.' : 'تم الحفظ ✓', true);
+        updatePreview();
+        renderList();
+      } catch (err) { flash('فشل الحفظ: ' + (err.message || err), false); }
+      finally { btn.disabled = false; }
+      return;
+    }
     const channel = form.channel.value.trim(), slug = form.r2_slug.value.trim();
     if (channel && !KEY_RE.test(channel)) return flash('Channel: حروف إنجليزية وأرقام و - _ فقط.', false);
     if (slug && !KEY_RE.test(slug)) return flash('R2 Slug: حروف إنجليزية وأرقام و - _ فقط.', false);
@@ -507,7 +598,8 @@
     const btn = $('#save');
     btn.disabled = true;
     try {
-      await persist([{ match_id: state.selected, is_visible: vis.getAttribute('aria-checked') === 'true', channel: channel || null, r2_slug: slug || null }]);
+      await persist([{ match_id: state.selected, is_visible: visible, channel: channel || null, r2_slug: slug || null, embed_url: null }]);
+      form.embed_url.value = '';
       if (slug && st && !st.live) flash('تم الحفظ ✓ — تنبيه: هذه القناة لا تبث الآن، شغّل البث عليها من لوحة الخادم.', false);
       else flash('تم الحفظ ✓', true);
       renderList();
@@ -532,12 +624,14 @@
     return null;
   }
   form.addEventListener('input', (e) => {
-    if (e.target !== form.r2_slug && e.target !== form.source_url) return;
-    const link = parseStreamLink(e.target.value);
+    if (e.target !== form.r2_slug && e.target !== form.source_url && e.target !== form.embed_url) return;
+    const pasted = e.target === form.embed_url ? (parseEmbed(e.target.value).url || e.target.value) : e.target.value;
+    const link = parseStreamLink(pasted);
     if (!link) return;
     if (link.channel) setChannel(link.channel);
     form.r2_slug.value = link.r2_slug || '';
     if (e.target === form.source_url) form.source_url.value = '';   // our own output, not a source
+    if (e.target === form.embed_url) { form.embed_url.value = ''; setMode('r2'); }   // our player: use the channel
     beFlash('تم التعرف على رابط المشغّل وتعبئة Channel و R2 Slug. اضغط "حفظ" لربطه بالمباراة.', true);
     updatePreview();
   });
@@ -677,7 +771,8 @@
       if (known && known !== slug) console.warn(`[stream-manager] CONFIG.CHANNELS.${channel} = ${known}, backend uses ${slug}. Update CONFIG.`);
       if (state.selected === matchId) { form.r2_slug.value = slug; updatePreview(); }
       const visible = state.selected === matchId ? vis.getAttribute('aria-checked') === 'true' : setOf(matchId).is_visible !== false;
-      await persist([{ match_id: matchId, is_visible: visible, channel, r2_slug: slug }]);
+      await persist([{ match_id: matchId, is_visible: visible, channel, r2_slug: slug, embed_url: null }]);
+      if (state.selected === matchId) form.embed_url.value = '';
       renderList();
       beFlash(`تم التشغيل (${data.channel.state || 'CONNECTING'}) وربط المباراة #${matchId} بالقناة ${channel}. ننتظر وصول البث...`, true);
       waitUntilLive(slug, matchId);
@@ -712,12 +807,11 @@
     const league = e.target.closest('[data-league]');
     let rows = [];
     if (eye) {
-      const s = setOf(eye.dataset.eye);
-      rows = [{ match_id: eye.dataset.eye, is_visible: !s.is_visible, channel: s.channel || null, r2_slug: s.r2_slug || null }];
+      rows = [visRow(eye.dataset.eye, !setOf(eye.dataset.eye).is_visible)];
     } else if (league) {
       const hide = league.dataset.hide === '1';
       rows = state.matches.filter((m) => m.leagueId === league.dataset.league)
-        .map((m) => { const s = setOf(m.id); return { match_id: m.id, is_visible: !hide, channel: s.channel || null, r2_slug: s.r2_slug || null }; });
+        .map((m) => visRow(m.id, !hide));
     } else return;
     (eye || league).disabled = true;
     try {
@@ -738,7 +832,7 @@
     const label = $(visible ? '#show-all' : '#hide-all').querySelector('span'), old = label.textContent;
     label.textContent = visible ? 'جارٍ الإظهار...' : 'جارٍ الإخفاء...';
     try {
-      await persist(targets.map((m) => { const s = setOf(m.id); return { match_id: m.id, is_visible: visible, channel: s.channel || null, r2_slug: s.r2_slug || null }; }));
+      await persist(targets.map((m) => visRow(m.id, visible)));
       if (state.selected) setVis(setOf(state.selected).is_visible !== false);
     } catch (err) { alert((visible ? 'فشل الإظهار: ' : 'فشل الإخفاء: ') + (err.message || err)); }
     finally { state.busy = false; label.textContent = old; renderList(); }

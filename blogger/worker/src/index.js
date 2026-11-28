@@ -44,7 +44,8 @@ const LOCAL_DASHBOARD_ORIGINS = [
 //            /api/matches/match_info/{match_id}/D/60
 //       matches_date_get: matches with is_visible = false are removed
 //       match_info:       passed through (hidden matches stay reachable by id)
-//       STREAM_ORIGINS:   a match with a stream gets "stream": { "r2_slug": "..." } (or { "channel" } if no slug)
+//       STREAM_ORIGINS:   a match with a stream gets "stream": { "r2_slug": "..." } (or { "channel" } if no slug),
+//                         or "stream": { "embed_url": "https://..." } for a direct external link (iframe)
 //                         (list and match_info). A FINISHED match (status 4) never gets one.
 //       Other origins:    any "stream" field is removed.
 //       ?raw=1 (dashboard origins only): no filtering, no edge cache
@@ -53,7 +54,6 @@ const LOCAL_DASHBOARD_ORIGINS = [
 //   /api/active-streams         -> 410 Gone (themes read match_info.stream instead)
 //   /api/channel-status?slugs=a,b  (dashboard origins only) -> { channels: { slug: { live, ageSec } } }
 //   /api/health                 -> {"status":"ok"}
-//
 //   /api/v1/news?lang=ar&page=1 -> https://majed-kooora.com/api/v1/news?lang=ar&page=1
 //   /api/v1/news-detail?id=N&lang=ar
 //                               -> https://majed-kooora.com/api/v1/news-detail?id=N&lang=ar
@@ -65,6 +65,7 @@ const LOCAL_DASHBOARD_ORIGINS = [
 //       Relative "/media/..." paths (and src/href="/..." inside content_html) become absolute.
 //       Upstream errors are never cached for 12 h: a clean JSON error is returned instead (or the
 //       last good copy, up to NEWS_STALE_TTL old, with X-Cache-Status: STALE).
+//
 // Secrets / vars / bindings:
 //   wrangler secret put SUPABASE_URL        https://<project>.supabase.co
 //   wrangler secret put SUPABASE_ANON_KEY   anon JWT or sb_publishable_... key (RLS: read-only)
@@ -411,13 +412,28 @@ async function buildResponse({ upstreamUrl, ttl, filterKind, pathId, raw, stream
 }
 
 // =============================================================================
-// Match settings (Supabase "match_settings": match_id, is_visible, channel, r2_slug).
-// channel / r2_slug are read only for stream-enabled origins (anon needs the column grant from
-// blogger/stream-manager/migrations/2026-11-25-stream-columns-for-stream-origins.sql).
+// Match settings (Supabase "match_settings": match_id, is_visible, channel, r2_slug, embed_url).
+// The stream columns are read only for stream-enabled origins (anon needs the column grants from
+// blogger/stream-manager/migrations/2026-11-25-stream-columns-for-stream-origins.sql and
+// 2026-11-28-embed-url.sql).
 // =============================================================================
 const settingsMemo = new Map();   // query URL -> { at, map }   (per isolate, best effort)
 const STREAM_DENIED_RETRY_MS = 60 * 1000;
 let streamColumnsDeniedAt = -Infinity;   // last time anon was refused channel / r2_slug (per isolate)
+let embedColumnDeniedAt = -Infinity;     // last time embed_url was refused / missing (per isolate)
+// Direct external player page (dashboard "رابط مباشر (Iframe)"). https only: an http:// iframe is
+// blocked as mixed content on the site, and javascript:/data: must never reach an iframe src.
+const EMBED_URL_MAX = 2048;
+function cleanEmbedUrl(value) {
+  const raw = String(value || "").trim();
+  if (!raw || raw.length > EMBED_URL_MAX || /[\s"'<>`]/.test(raw)) return "";
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" && u.hostname ? u.toString() : "";
+  } catch {
+    return "";
+  }
+}
 
 function supabaseConfig(env) {
   const base = String(env.SUPABASE_URL || "").replace(/\/+$/, "");
@@ -432,6 +448,8 @@ function supabaseConfig(env) {
 // with an R2 slug never publishes its channel key (the edge-mode name of the same stream).
 // With STREAM_PATH_SECRET the slug alone opens nothing: the playlist lives under a rotating key.
 function cleanStream(row) {
+  const embed_url = cleanEmbedUrl(row && row.embed_url);
+  if (embed_url) return { embed_url };
   const channel = STREAM_KEY_RE.test(String(row && row.channel || "")) ? String(row.channel) : "";
   const r2_slug = STREAM_KEY_RE.test(String(row && row.r2_slug || "")) ? String(row.r2_slug) : "";
   if (r2_slug) return { r2_slug };
@@ -444,8 +462,9 @@ function isFinished(match) {
 }
 
 // Settings for the given match ids -> Map(id -> { visible, stream }) or null if unavailable.
-// withStreams = false never asks for channel / r2_slug (stream = null for every row).
-async function loadSettings(ids, withStreams, env) {
+// withStreams = false never asks for channel / r2_slug / embed_url (stream = null for every row).
+// withEmbed (internal) = false skips embed_url (column not migrated yet / not granted to anon).
+async function loadSettings(ids, withStreams, env, withEmbed = true) {
   const cfg = supabaseConfig(env);
   if (!cfg) return { map: null, state: "off" };
   // Stream columns were refused recently: skip straight to the show/hide query (re-checked
@@ -454,9 +473,13 @@ async function loadSettings(ids, withStreams, env) {
     const fallback = await loadSettings(ids, false, env);
     return fallback.state === "ok" ? { map: fallback.map, state: "no-stream-access" } : fallback;
   }
+  // Same for embed_url alone: channel / r2_slug streams keep working without it.
+  if (withStreams && withEmbed && Date.now() - embedColumnDeniedAt < STREAM_DENIED_RETRY_MS) withEmbed = false;
   const list = [...new Set(ids.filter((id) => MATCH_ID_RE.test(id)))].sort().slice(0, 400);
   if (!list.length) return { map: new Map(), state: "ok" };
-  const cols = withStreams ? "match_id,is_visible,channel,r2_slug" : "match_id,is_visible";
+  const cols = withStreams
+    ? "match_id,is_visible,channel,r2_slug" + (withEmbed ? ",embed_url" : "")
+    : "match_id,is_visible";
   const q = `${cfg.base}/rest/v1/match_settings?select=${cols}&match_id=in.(${list.join(",")})`;
 
   const memo = settingsMemo.get(q);
@@ -468,6 +491,12 @@ async function loadSettings(ids, withStreams, env) {
       cf: { cacheEverything: true, cacheTtl: SETTINGS_TTL },
     });
     if (!res.ok) {
+      // embed_url refused (401/403: grant missing) or unknown (400: 42703, column not added):
+      // 2026-11-28-embed-url.sql not run. Retry with channel / r2_slug only.
+      if (withStreams && withEmbed && (res.status === 400 || res.status === 401 || res.status === 403)) {
+        embedColumnDeniedAt = Date.now();
+        return loadSettings(ids, true, env, false);
+      }
       // 401/403 for the stream columns = the anon column grant is missing (42501; migration
       // 2026-11-25-stream-columns-for-stream-origins.sql not run). Fall back to the show/hide
       // columns, so hidden matches stay hidden; the page just gets no streams.

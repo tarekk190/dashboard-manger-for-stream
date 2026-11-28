@@ -5726,7 +5726,7 @@ body#layout .sidebar { width: 320px; }
 
     // ------------------------------------------------------------------ live stream (dashboard)
     // The Worker merges the dashboard's match_settings into match_info for stream-enabled
-    // origins (px-league.site):  data.stream = { channel, r2_slug }   (absent = none)
+    // origins (px-league.site):  data.stream = { channel, r2_slug } or { embed_url }   (absent = none)
     // match_info is refreshed while the match is live, so a stream attached or removed in the
     // dashboard follows on the next refresh. No extra request.
     var STREAM_PLAYER_BASE = window.PXL_STREAM_PLAYER_BASE || 'https://live.smarterwho.site/player/';
@@ -5734,7 +5734,17 @@ body#layout .sidebar { width: 320px; }
     var streamBox = document.getElementById('match-stream');
     var streamSlot = document.getElementById('match-player-slot');
     var streamSrc = null;
+    // Direct external link (dashboard "رابط مباشر (Iframe)"): data.stream = { embed_url }.
+    // Loaded as-is in the same 16:9 iframe, so the external host carries all the traffic.
+    // https only (http is blocked as mixed content; javascript:/data: never reach the src).
+    function embedUrl(v) {
+      var raw = String(v || '').trim();
+      if (!raw || raw.length > 2048 || /[\s"'<>`]/.test(raw)) return '';
+      try { var e = new URL(raw); return e.protocol === 'https:' && e.hostname ? e.toString() : ''; }
+      catch (err) { return ''; }
+    }
     function streamUrl(s) {
+      if (s.embed_url) return embedUrl(s.embed_url);
       var channel = String(s.channel || ''), slug = String(s.r2_slug || '');
       var okChannel = STREAM_KEY_RE.test(channel), okSlug = STREAM_KEY_RE.test(slug);
       if (!okChannel && !okSlug) return '';
