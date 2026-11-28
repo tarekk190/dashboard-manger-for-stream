@@ -54,6 +54,17 @@ const LOCAL_DASHBOARD_ORIGINS = [
 //   /api/channel-status?slugs=a,b  (dashboard origins only) -> { channels: { slug: { live, ageSec } } }
 //   /api/health                 -> {"status":"ok"}
 //
+//   /api/v1/news?lang=ar&page=1 -> https://majed-kooora.com/api/v1/news?lang=ar&page=1
+//   /api/v1/news-detail?id=N&lang=ar
+//                               -> https://majed-kooora.com/api/v1/news-detail?id=N&lang=ar
+//       PUBLIC (mobile app): no Origin check, "Access-Control-Allow-Origin: *". Still rate limited.
+//       Only lang / page / id are forwarded (validated, sorted), so random query strings can't
+//       bypass the cache. Successful bodies are stored in the Cache API for 12 h
+//       (NEWS_CACHE_TTL) -> upstream is hit at most once per URL per data centre per 12 h.
+//       "X-Cache-Status: HIT | MISS | STALE" shows which path answered.
+//       Relative "/media/..." paths (and src/href="/..." inside content_html) become absolute.
+//       Upstream errors are never cached for 12 h: a clean JSON error is returned instead (or the
+//       last good copy, up to NEWS_STALE_TTL old, with X-Cache-Status: STALE).
 // Secrets / vars / bindings:
 //   wrangler secret put SUPABASE_URL        https://<project>.supabase.co
 //   wrangler secret put SUPABASE_ANON_KEY   anon JWT or sb_publishable_... key (RLS: read-only)
@@ -152,7 +163,13 @@ export default {
     // Runs before the Origin check so forged-Origin scrapers are throttled as well. Allowed
     // origins get CORS headers on the 429, so the page's script can see it and back off.
     if (request.method !== "OPTIONS" && !(await withinRateLimit(request, env))) {
-      return json({ error: "RATE_LIMITED", message: "Too many requests" }, 429, { ...cors, "Retry-After": "60" });
+      const limitedCors = NEWS_ROUTES[url.pathname] ? NEWS_CORS : cors;
+      return json({ error: "RATE_LIMITED", message: "Too many requests" }, 429, { ...limitedCors, "Retry-After": "60" });
+    }
+
+    // --- Public news proxy (mobile app; handled before the Origin gate) -----
+    if (NEWS_ROUTES[url.pathname]) {
+      return handleNews(request, url, ctx);
     }
 
     // --- CORS gate ----------------------------------------------------------
@@ -589,4 +606,220 @@ function json(body, status, headers) {
       "X-Content-Type-Options": "nosniff",
     },
   });
+}
+
+// =============================================================================
+// News proxy: majed-kooora.com /api/v1/news + /api/v1/news-detail with a 12-hour edge cache
+// -----------------------------------------------------------------------------
+// Public (used by the mobile app, which sends no Origin header): CORS "*", no Origin gate.
+// The per-IP RATE_LIMITER above still applies.
+// Cache API entries are per Cloudflare data centre, so upstream sees at most one request per
+// URL per data centre every NEWS_CACHE_TTL seconds.
+// =============================================================================
+const NEWS_UPSTREAM = "https://majed-kooora.com";
+const NEWS_CACHE_TTL = 43200;            // 12 hours: fresh copy served without touching upstream
+const NEWS_STALE_TTL = 3 * 86400;        // last good copy, served only while upstream is failing
+const NEWS_TIMEOUT_MS = 10000;
+const NEWS_CACHE_VERSION = "v1";         // bump to drop every cached news entry at once
+const NEWS_UPSTREAM_HEADERS = {
+  "Accept": "application/json",
+  "Accept-Language": "ar,en;q=0.8",
+  "Referer": "https://majed-kooora.com/news.html",
+  "Origin": "https://majed-kooora.com",
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+};
+const NEWS_CORS = {
+  "Access-Control-Allow-Origin": "*",
+  "Access-Control-Allow-Methods": "GET, OPTIONS",
+  "Access-Control-Allow-Headers": "Content-Type, Accept",
+  "Access-Control-Expose-Headers": "X-Cache-Status, Age, Retry-After",
+};
+// Only these query parameters are forwarded (validated, fixed order), so the cache key is
+// stable and random query strings cannot bypass the cache to hammer upstream.
+const NEWS_PARAM_RULES = {
+  lang: /^[a-z]{2}(-[A-Za-z]{2})?$/,
+  page: /^[1-9]\d{0,3}$/,
+  id: /^\d{1,12}$/,
+};
+const NEWS_ROUTES = {
+  "/api/v1/news": { params: ["lang", "page"], required: [] },
+  "/api/v1/news-detail": { params: ["id", "lang"], required: ["id"] },
+};
+// Keys whose relative string values are image paths and get an absolute URL.
+const NEWS_IMAGE_KEY_RE = /image|img|thumb|photo|picture|logo|icon|cover|avatar|banner/i;
+// Concurrent cache misses for the same URL share one upstream request (per isolate).
+const newsInflight = new Map();
+
+async function handleNews(request, url, ctx) {
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: { ...NEWS_CORS, "Access-Control-Max-Age": "86400" } });
+  }
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return newsError(405, "METHOD_NOT_ALLOWED", "Only GET is supported", { "Allow": "GET, HEAD, OPTIONS" });
+  }
+
+  const route = NEWS_ROUTES[url.pathname];
+  const query = new URLSearchParams();
+  for (const name of route.params) {
+    const value = (url.searchParams.get(name) || "").trim();
+    if (!value) {
+      if (route.required.includes(name)) return newsError(400, "MISSING_PARAMETER", `Query parameter "${name}" is required`);
+      continue;
+    }
+    if (!NEWS_PARAM_RULES[name].test(value)) return newsError(400, "INVALID_PARAMETER", `Invalid value for "${name}"`);
+    query.set(name, value);
+  }
+  const qs = query.toString();
+  const pathAndQuery = url.pathname + (qs ? "?" + qs : "");
+  const upstreamUrl = NEWS_UPSTREAM + pathAndQuery;
+  const cacheKey = new Request(`${url.origin}/__pxl_news/${NEWS_CACHE_VERSION}${pathAndQuery}`);
+  const staleKey = new Request(`${url.origin}/__pxl_news_stale/${NEWS_CACHE_VERSION}${pathAndQuery}`);
+
+  // 1. Fresh copy (< 12 h old): answered from the edge, upstream untouched.
+  const hit = await newsCacheMatch(cacheKey);
+  if (hit) {
+    const age = newsAge(hit);
+    const remaining = Math.max(0, NEWS_CACHE_TTL - age);
+    return newsRespond(request, hit.body, "HIT", `public, max-age=${remaining}, s-maxage=${remaining}`, age);
+  }
+
+  // 2. Miss: one upstream request per URL per isolate, stored for 12 h only when it succeeded.
+  let pending = newsInflight.get(cacheKey.url);
+  if (!pending) {
+    pending = fetchNews(upstreamUrl);
+    newsInflight.set(cacheKey.url, pending);
+    ctx.waitUntil(
+      pending
+        .then((r) => r.ok ? Promise.all([
+          newsCachePut(cacheKey, r.bytes, NEWS_CACHE_TTL),
+          newsCachePut(staleKey, r.bytes, NEWS_STALE_TTL),
+        ]) : null)
+        .catch(() => {})
+        .finally(() => newsInflight.delete(cacheKey.url))
+    );
+  }
+  const result = await pending;
+  if (result.ok) {
+    return newsRespond(request, result.bytes, "MISS", `public, max-age=${NEWS_CACHE_TTL}, s-maxage=${NEWS_CACHE_TTL}`, 0);
+  }
+
+  // 3. Upstream failed: last good copy if there is one (not cached by the client), else JSON error.
+  const stale = await newsCacheMatch(staleKey);
+  if (stale) {
+    return newsRespond(request, stale.body, "STALE", "no-store", newsAge(stale));
+  }
+  return newsError(result.status, result.code, result.message, { "X-Cache-Status": "MISS" });
+}
+
+// Never rejects: returns { ok: true, bytes } or { ok: false, status, code, message }.
+async function fetchNews(upstreamUrl) {
+  let res;
+  try {
+    res = await fetch(upstreamUrl, {
+      method: "GET",
+      headers: NEWS_UPSTREAM_HEADERS,
+      redirect: "follow",                 // majed-kooora.com currently 308-redirects to its new host
+      signal: AbortSignal.timeout(NEWS_TIMEOUT_MS),
+    });
+  } catch (err) {
+    const timedOut = err && err.name === "TimeoutError";
+    return { ok: false, status: 504, code: timedOut ? "UPSTREAM_TIMEOUT" : "UPSTREAM_UNREACHABLE", message: "News source did not respond" };
+  }
+
+  let doc = null;
+  try {
+    doc = JSON.parse(new TextDecoder("utf-8").decode(await res.arrayBuffer()));
+  } catch {
+    doc = null;
+  }
+
+  if (res.status !== 200 || !doc || typeof doc !== "object" || doc.success === false) {
+    // Upstream reports a missing article as 502 {"error":"UPSTREAM_HTTP_403"}; plain 403/404 too.
+    const upstreamCode = doc && typeof doc.error === "string" ? doc.error : "";
+    if (res.status === 403 || res.status === 404 || /_(403|404)$/.test(upstreamCode)) {
+      return { ok: false, status: 404, code: "NEWS_NOT_FOUND", message: "News item not found" };
+    }
+    if (res.status === 429) {
+      return { ok: false, status: 503, code: "UPSTREAM_RATE_LIMITED", message: "News source is busy, try again later" };
+    }
+    if (res.status === 200) {
+      return { ok: false, status: 502, code: "UPSTREAM_INVALID_RESPONSE", message: "News source returned an unexpected response" };
+    }
+    return { ok: false, status: 502, code: "UPSTREAM_ERROR", message: `News source returned ${res.status}` };
+  }
+
+  // Absolute URLs use the host that actually served the data (after redirects), so the app's
+  // image requests don't pay an extra redirect.
+  let base = NEWS_UPSTREAM;
+  try { base = new URL(res.url || NEWS_UPSTREAM).origin; } catch {}
+  const body = JSON.stringify(absolutizeNewsMedia(doc, base, ""));
+  return { ok: true, bytes: new TextEncoder().encode(body) };
+}
+
+function absolutizeNewsMedia(value, base, key) {
+  if (Array.isArray(value)) return value.map((v) => absolutizeNewsMedia(v, base, key));
+  if (value && typeof value === "object") {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) out[k] = absolutizeNewsMedia(v, base, k);
+    return out;
+  }
+  if (typeof value !== "string") return value;
+  if (/html$/i.test(key)) {
+    // src="/media/..", href="/..." inside article HTML; protocol-relative "//..." gets https:
+    return value
+      .replace(/(\s(?:src|href|data-src)\s*=\s*["'])\/(?!\/)/gi, `$1${base}/`)
+      .replace(/(\s(?:src|href|data-src)\s*=\s*["'])\/\//gi, "$1https://");
+  }
+  if (value.startsWith("//") && NEWS_IMAGE_KEY_RE.test(key)) return "https:" + value;
+  if (value.startsWith("/") && !value.startsWith("//") &&
+      (value.startsWith("/media/") || NEWS_IMAGE_KEY_RE.test(key))) {
+    return base + value;
+  }
+  return value;
+}
+
+async function newsCacheMatch(key) {
+  try {
+    return (await caches.default.match(key)) || null;
+  } catch {
+    return null;
+  }
+}
+
+async function newsCachePut(key, bytes, ttl) {
+  try {
+    await caches.default.put(key, new Response(bytes, {
+      status: 200,
+      headers: {
+        "Content-Type": "application/json; charset=utf-8",
+        "Cache-Control": `public, max-age=${ttl}, s-maxage=${ttl}`,
+        "X-PXL-Stored-At": String(Date.now()),
+      },
+    }));
+  } catch {
+    // Cache API unavailable (e.g. *.workers.dev): requests still work, they just go upstream.
+  }
+}
+
+function newsAge(cached) {
+  const storedAt = Number(cached.headers.get("X-PXL-Stored-At"));
+  return Number.isFinite(storedAt) ? Math.max(0, Math.floor((Date.now() - storedAt) / 1000)) : 0;
+}
+
+function newsRespond(request, body, cacheStatus, cacheControl, age) {
+  return new Response(request.method === "HEAD" ? null : body, {
+    status: 200,
+    headers: {
+      ...NEWS_CORS,
+      "Content-Type": "application/json; charset=utf-8",
+      "Cache-Control": cacheControl,
+      "Age": String(age),
+      "X-Cache-Status": cacheStatus,
+      "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
+function newsError(status, code, message, extra = {}) {
+  return json({ success: false, error: code, message }, status, { ...NEWS_CORS, ...extra });
 }
